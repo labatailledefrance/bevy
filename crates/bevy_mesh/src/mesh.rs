@@ -1377,23 +1377,38 @@ impl Mesh {
 
         let vertex_size = self.get_vertex_size() as usize;
         let vertex_count = self.count_vertices();
-        // bundle into interleaved buffers
-        let mut attribute_offset = 0;
-        for attribute_data in mesh_attributes.values() {
-            let attribute_size = attribute_data.attribute.format.size() as usize;
-            let attributes_bytes = attribute_data.values.get_bytes();
-            for (vertex_index, attribute_bytes) in attributes_bytes
-                .chunks_exact(attribute_size)
-                .take(vertex_count)
-                .enumerate()
-            {
-                let offset = vertex_index * vertex_size + attribute_offset;
-                slice
-                    .slice(offset..offset + attribute_size)
-                    .copy_from_slice(attribute_bytes);
+        if vertex_size == 0 || vertex_count == 0 {
+            return;
+        }
+        let attributes: Vec<(usize, &[u8])> = mesh_attributes
+            .values()
+            .map(|a| (a.attribute.format.size() as usize, a.values.get_bytes()))
+            .collect();
+        // `slice` is often mapped GPU memory, which may be write-combining: scattered
+        // small writes into it (one per attribute per vertex) are very slow. Interleave
+        // a chunk of vertices in ordinary memory, then copy the chunk in one sequential
+        // write.
+        const CHUNK_VERTICES: usize = 256;
+        let mut chunk = vec![0u8; CHUNK_VERTICES.min(vertex_count) * vertex_size];
+        let mut first = 0;
+        while first < vertex_count {
+            let count = CHUNK_VERTICES.min(vertex_count - first);
+            let mut attribute_offset = 0;
+            for &(attribute_size, attribute_bytes) in &attributes {
+                let source =
+                    &attribute_bytes[first * attribute_size..(first + count) * attribute_size];
+                for (i, value) in source.chunks_exact(attribute_size).enumerate() {
+                    let offset = i * vertex_size + attribute_offset;
+                    chunk[offset..offset + attribute_size].copy_from_slice(value);
+                }
+                attribute_offset += attribute_size;
             }
-
-            attribute_offset += attribute_size;
+            let start = first * vertex_size;
+            let len = count * vertex_size;
+            slice
+                .slice(start..start + len)
+                .copy_from_slice(&chunk[..len]);
+            first += count;
         }
     }
 
@@ -4128,5 +4143,32 @@ mod tests {
             assert!(uv1.is_none());
             assert_eq!(pos.unwrap().0, &Mesh::ATTRIBUTE_POSITION);
         }
+    }
+
+    #[test]
+    fn packed_vertex_buffer_data_is_interleaved_per_vertex() {
+        // More vertices than one chunk, and a partial last chunk.
+        let n = 600;
+        let positions: Vec<[f32; 3]> = (0..n).map(|i| [i as f32, 1.0, -(i as f32)]).collect();
+        let uvs: Vec<[f32; 2]> = (0..n).map(|i| [i as f32 * 0.5, 2.0]).collect();
+        let colors: Vec<[f32; 4]> = (0..n).map(|i| [0.25, i as f32, 0.75, 1.0]).collect();
+        let mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+
+        // Naive interleaving, vertex by vertex, attributes in id order.
+        let mut expected = Vec::new();
+        for v in 0..n {
+            for (attribute, values) in mesh.attributes() {
+                let size = attribute.format.size() as usize;
+                expected.extend_from_slice(&values.get_bytes()[v * size..(v + 1) * size]);
+            }
+        }
+        assert_eq!(expected.len(), mesh.get_vertex_buffer_size());
+        assert_eq!(mesh.create_packed_vertex_buffer_data(), expected);
     }
 }
